@@ -92,6 +92,30 @@ class ListResponse(BaseModel):
     results: List[SearchResult]
 
 
+def _page_error_code(status: int) -> str:
+    """Return a stable, machine-readable code for a page fetch failure."""
+    codes = {
+        400: "UPSTREAM_BAD_REQUEST",
+        401: "UPSTREAM_AUTH_REQUIRED",
+        403: "UPSTREAM_ACCESS_DENIED",
+        404: "PAGE_NOT_FOUND",
+        408: "UPSTREAM_TIMEOUT",
+        429: "UPSTREAM_RATE_LIMITED",
+        504: "UPSTREAM_TIMEOUT",
+    }
+    return codes.get(status, "PAGE_FETCH_FAILED")
+
+
+def _page_error_status(errors: list[tuple[str, ErrorType]]) -> int:
+    """Preserve an unambiguous HTTP status, otherwise use Bad Gateway."""
+    statuses = {error.status for _, error in errors}
+    if len(statuses) == 1:
+        status = statuses.pop()
+        if 400 <= status <= 599:
+            return status
+    return 502
+
+
 # -----------------------
 # App + Lifespan
 # -----------------------
@@ -198,19 +222,37 @@ async def page(req: PageRequest) -> PageResponse:
 
     pipeline = _pipeline
     docs = []
-    errors = []
+    errors: list[tuple[str, ErrorType]] = []
     for url in urls:
         result = await pipeline.fetch_one(url)
         if isinstance(result, ErrorType):
-            # raise HTTPException(status_code=result.status_code, detail=result.message)
-            errors.append(result)
-            logger.error(f"{result.message}")
+            errors.append((url, result))
+            logger.error("page fetch failed for %s: %s", url, result.message)
         else:
             docs.append(result)
 
-    if not result:
-        msg = "\n".join([v.message for v in errors])
-        raise HTTPException(status_code=500, detail=msg)
+    if errors:
+        failed_count = len(errors)
+        requested_count = len(urls)
+        raise HTTPException(
+            status_code=_page_error_status(errors),
+            detail={
+                "code": "PAGE_FETCH_FAILED",
+                "message": (
+                    f"Failed to fetch {failed_count} of {requested_count} requested "
+                    "page(s)."
+                ),
+                "errors": [
+                    {
+                        "url": url,
+                        "code": _page_error_code(error.status),
+                        "status_code": error.status,
+                        "message": error.message,
+                    }
+                    for url, error in errors
+                ],
+            },
+        )
     return PageResponse(
         docs=[DocOut(url=d.url, title=d.title, markdown=d.markdown) for d in docs],
     )

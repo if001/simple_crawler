@@ -131,7 +131,7 @@ class SearchScrapePipeline:
             # 5) bot/challenge判定（HTTP段階）
             bot_reason = self._bot.detect(page)
             if bot_reason is not None:
-                logger.warning(f"bot detect: {url}")
+                logger.warning(f"bot detect: {url}, {bot_reason}")
                 if bot_reason != "challenge_page_200":
                     # bot扱いで “しばらく触らない”
                     self._neg_cache.put(
