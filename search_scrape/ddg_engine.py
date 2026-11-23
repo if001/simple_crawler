@@ -7,6 +7,7 @@ import urllib
 from .interfaces import SearchEngine
 from .models import SearchQuery, SearchResult, TimeRange
 from .url_utils import normalize_url, dedupe_urls
+from .search_engines import SearchError
 
 from logging import getLogger, basicConfig, INFO, WARNING, DEBUG
 
@@ -30,7 +31,8 @@ class DuckDuckGoHtmlSearchEngine(SearchEngine):
         # language は検索エンジン依存が強いので、ここでは“将来差し替え前提のオプション”として保持のみ。
         # DDGに確実に効かせる保証はしない（必要ならエンジン別に対応を拡張）。
 
-        r = await self._client.get(
+        try:
+            r = await self._client.get(
             "https://html.duckduckgo.com/html/",
             params=params,
             headers={
@@ -44,14 +46,21 @@ class DuckDuckGoHtmlSearchEngine(SearchEngine):
                 "Referer": "https://html.duckduckgo.com/",
             },
             timeout=15.0,
-        )
-        # r.raise_for_status()
+            )
+        except httpx.RequestError as exc:
+            raise SearchError("SEARCH_UNAVAILABLE", "DuckDuckGo search connection failed.") from exc
+        if r.status_code != 200:
+            raise SearchError("SEARCH_UNAVAILABLE", "DuckDuckGo search returned an error.")
         soup = BeautifulSoup(r.text, "html.parser")
         raw: list[SearchResult] = []
         if not soup:
             logger.warning("soup not found")
             return []
         raw_results = soup.select(".result")
+        if soup.select_one("#challenge-form, .anomaly-modal, form[action*='anomaly.js']"):
+            raise SearchError("SEARCH_RATE_LIMITED", "DuckDuckGo returned a challenge.")
+        if not raw_results and not soup.select_one(".no-results, .result--no-result"):
+            raise SearchError("SEARCH_INVALID_RESPONSE", "DuckDuckGo returned an unrecognized search page.")
         logger.info(f"raw results: {len(raw_results)}")
         for i, result in enumerate(raw_results, start=1):
             title_elem = result.select_one(".result__title")
@@ -99,6 +108,9 @@ class DuckDuckGoHtmlSearchEngine(SearchEngine):
                 # 後段で正規化/重複除去で減るので多めに取る
                 break
 
+        if not raw and not soup.select_one(".no-results, .result--no-result"):
+            raise SearchError("SEARCH_INVALID_RESPONSE", "DuckDuckGo search results could not be parsed.")
+
         logger.info(f"Successfully found {len(raw)} raws")
         # 正規化 + 重複除去（検索品質）
         normalized_urls = [normalize_url(x.url) for x in raw if x.url]
@@ -113,7 +125,6 @@ class DuckDuckGoHtmlSearchEngine(SearchEngine):
                 url_to_best[nu] = item
 
         out: list[SearchResult] = []
-        print('query.k', query.k)
         for rank, u in enumerate(unique_urls[: query.k], start=1):
             base = url_to_best.get(u)
             if base:

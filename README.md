@@ -112,6 +112,17 @@ curl -X POST http://localhost:8000/search \
 | NEG_CACHE_TTL_S        | 1800      | キャッシュ有効時間     |
 | FETCH_TIMEOUT_S        | 20        | fetch timeout |
 | MIN_MARKDOWN_CHARS     | 400       | 最低本文サイズ       |
+| BRAVE_SEARCH_API_KEY   | 未設定    | DuckDuckGo 失敗時に使用する Brave Search API キー |
+| SEARCH_REQUESTS_PER_MINUTE | 30 | 検索先への送信回数の上限（1分間、1以上） |
+
+`BRAVE_SEARCH_API_KEY` は環境変数、または起動ディレクトリの `.env` に設定できます（`.env.example` 参照）。
+既存の環境変数が `.env` より優先されます。Docker では `--env-file .env` を指定してください。
+DuckDuckGo が失敗した場合、キーが設定されていれば Brave にフォールバックします。
+Brave の検索は1回につき最大20件で、`k` が20を超えても最大20件です。
+Brave API の利用にはアカウントと利用料金の確認が必要です。
+検索先への送信回数は `/list` と `/search` で共有し、DuckDuckGo と Brave への各リクエストをそれぞれ1回と数えます。
+上限を超えた場合は HTTP 429 と `SEARCH_LOCAL_RATE_LIMITED`、再試行までの秒数を示す `Retry-After` ヘッダーを返します。
+制限はプロセス内で管理されるため、複数ワーカーや複数コンテナ間では共有されません。
 
 例:
 

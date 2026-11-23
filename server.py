@@ -6,8 +6,14 @@ from typing import Optional, List
 import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from dotenv import load_dotenv
 
 from search_scrape.ddg_engine import DuckDuckGoHtmlSearchEngine
+from search_scrape.search_engines import (
+    BraveSearchEngine, FallbackSearchEngine, RateLimitedSearchEngine,
+    SearchError, SearchRateLimiter,
+)
+from search_scrape.interfaces import SearchEngine
 from search_scrape.fetchers import (
     FetchPolicy,
     HttpxPageFetcher,
@@ -125,6 +131,7 @@ app = FastAPI(title="search-scrape-server")
 # shared singletons
 _http_client: httpx.AsyncClient | None = None
 _pipeline: SearchScrapePipeline | None = None
+_search_engine: SearchEngine | None = None
 
 
 def _env_int(name: str, default: int) -> int:
@@ -139,11 +146,19 @@ def _env_int(name: str, default: int) -> int:
 
 @app.on_event("startup")
 async def startup() -> None:
-    global _http_client, _pipeline
+    global _http_client, _pipeline, _search_engine
+
+    load_dotenv()
 
     _http_client = httpx.AsyncClient(max_redirects=5)
 
-    engine = DuckDuckGoHtmlSearchEngine(_http_client)
+    key = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
+    limiter = SearchRateLimiter(_env_int("SEARCH_REQUESTS_PER_MINUTE", 30))
+    _search_engine = FallbackSearchEngine(
+        RateLimitedSearchEngine(DuckDuckGoHtmlSearchEngine(_http_client), limiter),
+        RateLimitedSearchEngine(BraveSearchEngine(_http_client, key), limiter) if key else None,
+    )
+    engine = _search_engine
 
     # Fetch policy (safety checks are inside fetchers.py)
     fetch_policy = FetchPolicy(
@@ -186,17 +201,26 @@ async def startup() -> None:
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
-    global _http_client
+    global _http_client, _search_engine
     if _http_client is not None:
         await _http_client.aclose()
         _http_client = None
+    _search_engine = None
+
+
+@app.exception_handler(SearchError)
+async def search_error_handler(request, exc: SearchError):
+    from fastapi.responses import JSONResponse
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+    return JSONResponse(status_code=exc.status_code, content={"detail": {"code": exc.code, "message": str(exc)}}, headers=headers)
 
 
 @app.post("/list", response_model=ListResponse)
 async def list(req: ListRequest) -> ListResponse:
     assert _pipeline is not None
     assert _http_client is not None
-    engine = DuckDuckGoHtmlSearchEngine(_http_client)
+    assert _search_engine is not None
+    engine = _search_engine
 
     query = SearchQuery(
         q=req.q,
@@ -276,7 +300,8 @@ async def search(req: SearchRequest) -> SearchResponse:
         # ※ pipeline内のnegative cache等は pipelineのインスタンスに紐づくので、
         # ここでは “browserを使わないfetcherだけ差し替え” を簡潔に行うため、
         # 既存pipelineの fetcher を直接差し替えず、別pipelineを都度作る（小規模なら十分）。
-        engine = DuckDuckGoHtmlSearchEngine(_http_client)
+        assert _search_engine is not None
+        engine = _search_engine
         fetch_policy = FetchPolicy(
             timeout_s=float(os.getenv("FETCH_TIMEOUT_S", "20.0")),
             require_html=True,
@@ -306,6 +331,8 @@ async def search(req: SearchRequest) -> SearchResponse:
 
     result, errors = await pipeline.run(query)
     if not result:
+        if not errors:
+            return SearchResponse(query=req.q, k=req.k, docs=[])
         msg = "\n".join([v.message for v in errors])
         raise HTTPException(status_code=500, detail=msg)
     docs: List[MarkdownDocument] = result
