@@ -18,6 +18,8 @@ DuckDuckGo を用いて検索し、取得したページの本文を Markdown �
 * POST `/page` で指定URLの本文のみ取得
 * DuckDuckGo 検索
 * HTTP fetch → 必要に応じて Playwright 昇格
+* 本文抽出に trafilatura を使用し、失敗時はヒューリスティックにフォールバック
+* Playwright のブラウザプロセスを再利用し、取得ごとに context を分離
 * Bot / 429 / 503 などは一時キャッシュして再アクセスしない
 * 同一ドメインの並列アクセス制限
 
@@ -25,7 +27,7 @@ DuckDuckGo を用いて検索し、取得したページの本文を Markdown �
 
 * テキストページのみ
 * PDF / 動画 / 画像は扱いません
-* リンクは辿りません
+* 本文中のリンクは Markdown に保持しますが、リンクを辿るクロールはしません
 
 # Docker 起動
 
@@ -267,6 +269,16 @@ curl -X POST http://localhost:8000/page \
 | NEG_CACHE_TTL_S        | 1800      | キャッシュ有効時間     |
 | FETCH_TIMEOUT_S        | 20        | fetch timeout |
 | MIN_MARKDOWN_CHARS     | 400       | 最低本文サイズ       |
+| MIN_HTML_CHARS_FOR_ESCALATION | 2000 | Playwrightへ昇格するHTML文字数の閾値 |
+| USER_AGENT             | Chrome相当 | HTTP取得・ブラウザ共通のUser-Agent |
+| ACCEPT_LANGUAGE        | ja,en-US;q=0.9,en;q=0.8 | HTTP取得・ブラウザ共通のAccept-Language |
+| BROWSER_LOCALE         | ja-JP     | ブラウザのlocale |
+| BROWSER_WAIT_UNTIL     | domcontentloaded | ページ読み込み待機条件（commit / domcontentloaded / load / networkidle） |
+| BROWSER_NETWORK_IDLE_TIMEOUT_MS | 3000 | networkidleを待つ上限（ミリ秒） |
+| BROWSER_WAIT_SELECTOR  | article, main, [role='main'] | 本文コンテナを待つセレクタ（空で無効） |
+| BROWSER_WAIT_SELECTOR_TIMEOUT_MS | 2000 | 本文コンテナを待つ上限（ミリ秒） |
+| BROWSER_EXTRA_WAIT_MS  | 250       | 読み込み後の追加待機（ミリ秒） |
+| EXTRACT_INCLUDE_LINKS  | true      | 本文中のリンクをMarkdownに残すか |
 | BRAVE_SEARCH_API_KEY   | 未設定    | DuckDuckGo 失敗時に使用する Brave Search API キー |
 | SEARCH_REQUESTS_PER_MINUTE | 30 | 検索先への送信回数の上限（1分間、1以上） |
 

@@ -15,12 +15,14 @@ from search_scrape.search_engines import (
 )
 from search_scrape.interfaces import SearchEngine
 from search_scrape.fetchers import (
+    DEFAULT_ACCEPT_LANGUAGE,
+    DEFAULT_USER_AGENT,
     FetchPolicy,
     HttpxPageFetcher,
     BrowserPageFetcher,
     HybridFetcher,
 )
-from search_scrape.extractor import SimpleHtmlCleaner, MarkdownifyConverter
+from search_scrape.extractor import TrafilaturaHtmlCleaner, MarkdownifyConverter
 from search_scrape.pipeline import SearchScrapePipeline, PipelineConfig
 from search_scrape.concurrency import ConcurrencyConfig
 from search_scrape.cache import NegativeCacheConfig
@@ -140,6 +142,7 @@ app = FastAPI(title="search-scrape-server")
 _http_client: httpx.AsyncClient | None = None
 _pipeline: SearchScrapePipeline | None = None
 _search_engine: SearchEngine | None = None
+_browser_fetcher: BrowserPageFetcher | None = None
 
 
 def _env_int(name: str, default: int) -> int:
@@ -152,9 +155,52 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    if v is None:
+        return default
+    return v.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _build_fetch_policy() -> FetchPolicy:
+    wait_until = os.getenv("BROWSER_WAIT_UNTIL", "domcontentloaded").strip().lower()
+    if wait_until not in {"commit", "domcontentloaded", "load", "networkidle"}:
+        logger.warning(
+            "Invalid BROWSER_WAIT_UNTIL=%r; falling back to domcontentloaded",
+            wait_until,
+        )
+        wait_until = "domcontentloaded"
+
+    wait_selector = os.getenv("BROWSER_WAIT_SELECTOR", "article, main, [role='main']")
+    return FetchPolicy(
+        timeout_s=float(os.getenv("FETCH_TIMEOUT_S", "20.0")),
+        require_html=True,
+        min_html_chars=_env_int("MIN_HTML_CHARS", 2000),
+        user_agent=os.getenv("USER_AGENT", "").strip() or DEFAULT_USER_AGENT,
+        accept_language=os.getenv("ACCEPT_LANGUAGE", "").strip()
+        or DEFAULT_ACCEPT_LANGUAGE,
+        locale=os.getenv("BROWSER_LOCALE", "ja-JP").strip() or "ja-JP",
+        browser_wait_until=wait_until,
+        browser_network_idle_timeout_ms=_env_int(
+            "BROWSER_NETWORK_IDLE_TIMEOUT_MS", 3000
+        ),
+        browser_wait_selector=wait_selector.strip() or None,
+        browser_wait_selector_timeout_ms=_env_int(
+            "BROWSER_WAIT_SELECTOR_TIMEOUT_MS", 2000
+        ),
+        browser_extra_wait_ms=_env_int("BROWSER_EXTRA_WAIT_MS", 250),
+    )
+
+
+def _build_cleaner() -> TrafilaturaHtmlCleaner:
+    return TrafilaturaHtmlCleaner(
+        include_links=_env_bool("EXTRACT_INCLUDE_LINKS", True)
+    )
+
+
 @app.on_event("startup")
 async def startup() -> None:
-    global _http_client, _pipeline, _search_engine
+    global _http_client, _pipeline, _search_engine, _browser_fetcher
 
     load_dotenv()
 
@@ -169,18 +215,12 @@ async def startup() -> None:
     engine = _search_engine
 
     # Fetch policy (safety checks are inside fetchers.py)
-    fetch_policy = FetchPolicy(
-        timeout_s=float(os.getenv("FETCH_TIMEOUT_S", "20.0")),
-        require_html=True,
-        min_html_chars=_env_int("MIN_HTML_CHARS", 2000),
-    )
+    fetch_policy = _build_fetch_policy()
     http_fetcher = HttpxPageFetcher(_http_client, policy=fetch_policy)
 
-    # browser fetcher will be selected per-request (enable_browser)
-    # pipeline needs HybridFetcher, so we create it with browser fetcher by default;
-    # if request disables browser, we will recreate a "no browser" HybridFetcher per request (cheap).
-    browser_fetcher = BrowserPageFetcher(policy=fetch_policy)
-    hybrid_fetcher = HybridFetcher(http_fetcher, browser_fetcher)
+    # The browser process is reused across requests; contexts are per fetch.
+    _browser_fetcher = BrowserPageFetcher(policy=fetch_policy)
+    hybrid_fetcher = HybridFetcher(http_fetcher, _browser_fetcher)
 
     cfg = PipelineConfig(
         concurrency=ConcurrencyConfig(
@@ -200,7 +240,7 @@ async def startup() -> None:
     _pipeline = SearchScrapePipeline(
         engine=engine,
         fetcher=hybrid_fetcher,
-        cleaner=SimpleHtmlCleaner(),
+        cleaner=_build_cleaner(),
         converter=MarkdownifyConverter(),
         config=cfg,
         post_processor=None,  # 将来拡張
@@ -209,7 +249,10 @@ async def startup() -> None:
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
-    global _http_client, _search_engine
+    global _http_client, _search_engine, _browser_fetcher
+    if _browser_fetcher is not None:
+        await _browser_fetcher.close()
+        _browser_fetcher = None
     if _http_client is not None:
         await _http_client.aclose()
         _http_client = None
@@ -315,18 +358,14 @@ async def search(req: SearchRequest) -> SearchResponse:
         # 既存pipelineの fetcher を直接差し替えず、別pipelineを都度作る（小規模なら十分）。
         assert _search_engine is not None
         engine = _search_engine
-        fetch_policy = FetchPolicy(
-            timeout_s=float(os.getenv("FETCH_TIMEOUT_S", "20.0")),
-            require_html=True,
-            min_html_chars=_env_int("MIN_HTML_CHARS", 2000),
-        )
+        fetch_policy = _build_fetch_policy()
         http_fetcher = HttpxPageFetcher(_http_client, policy=fetch_policy)
         hybrid_fetcher = HybridFetcher(http_fetcher, browser_fetcher=None)
 
         pipeline = SearchScrapePipeline(
             engine=engine,
             fetcher=hybrid_fetcher,
-            cleaner=SimpleHtmlCleaner(),
+            cleaner=_build_cleaner(),
             converter=MarkdownifyConverter(),
             config=_pipeline._cfg,  # 既存設定を流用（軽量）
             post_processor=None,

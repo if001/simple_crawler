@@ -1,7 +1,7 @@
 import asyncio
 
 from search_scrape.cache import NegativeCacheConfig
-from search_scrape.models import ErrorType, PageFetchResult
+from search_scrape.models import ErrorType, MarkdownDocument, PageFetchResult
 from search_scrape.pipeline import PipelineConfig, SearchScrapePipeline
 
 
@@ -87,3 +87,19 @@ def test_non_html_reports_content_type(tmp_path):
     assert isinstance(result, ErrorType)
     assert result.status == 500
     assert result.message == "unsupported content type: application/pdf"
+
+
+def test_short_http_page_survives_browser_fallback_failure(tmp_path):
+    page = PageFetchResult(
+        requested_url="https://example.com/short",
+        final_url="https://example.com/short",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        html="<main><p>short but useful content</p></main>",
+    )
+    pipeline = _pipeline(tmp_path, page)
+
+    result = asyncio.run(pipeline.fetch_one(page.requested_url))
+
+    assert isinstance(result, MarkdownDocument)
+    assert "short but useful content" in result.markdown

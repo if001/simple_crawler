@@ -67,6 +67,13 @@ async def validate_url_safe(url: str, policy: UrlSafetyPolicy) -> None:
             raise UrlSafetyError(f"resolved IP is blocked: {ip}")
 
 
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+)
+DEFAULT_ACCEPT_LANGUAGE = "ja,en-US;q=0.9,en;q=0.8"
+
+
 @dataclass(frozen=True)
 class FetchPolicy:
     safety: UrlSafetyPolicy = UrlSafetyPolicy()
@@ -75,6 +82,19 @@ class FetchPolicy:
     require_html: bool = True
     # “昇格判定”で使う最低文字数（本文抽出前の粗い指標）
     min_html_chars: int = 2_000
+
+    # Shared between the HTTP and browser fetchers so both see the same client.
+    user_agent: str = DEFAULT_USER_AGENT
+    accept_language: str = DEFAULT_ACCEPT_LANGUAGE
+    locale: str = "ja-JP"
+
+    # Browser rendering controls.  Longer waits improve SPA content quality at
+    # the cost of a slower browser fallback.
+    browser_wait_until: str = "domcontentloaded"
+    browser_network_idle_timeout_ms: int = 3_000
+    browser_wait_selector: Optional[str] = "article, main, [role='main']"
+    browser_wait_selector_timeout_ms: int = 2_000
+    browser_extra_wait_ms: int = 250
 
 
 class HttpxPageFetcher(PageFetcher):
@@ -93,9 +113,9 @@ class HttpxPageFetcher(PageFetcher):
             follow_redirects=True,
             timeout=self._policy.timeout_s,
             headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124",
+                "User-Agent": self._policy.user_agent,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+                "Accept-Language": self._policy.accept_language,
                 "Accept-Encoding": "gzip, deflate, br",
                 "Connection": "keep-alive",
                 "Upgrade-Insecure-Requests": "1",
@@ -117,49 +137,120 @@ class HttpxPageFetcher(PageFetcher):
         )
 
 
+async def _block_heavy_resources(route, request) -> None:
+    if request.resource_type in {"image", "media", "font"}:
+        await route.abort()
+    else:
+        await route.continue_()
+
+
 class BrowserPageFetcher(PageFetcher):
     """
     Playwrightでレンダリング後HTMLを取得。
-    依存が重いので必要時だけ使う（HybridFetcherから呼ばれる想定）。
+    ブラウザはプロセス内で再利用し、取得ごとにcontextだけ作り直す。
     """
 
     def __init__(self, policy: FetchPolicy = FetchPolicy()) -> None:
         self._policy = policy
+        self._playwright = None
+        self._browser = None
+        self._lock = asyncio.Lock()
+
+    async def _close_browser_locked(self) -> None:
+        browser, self._browser = self._browser, None
+        playwright, self._playwright = self._playwright, None
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
+
+    async def _ensure_browser(self):
+        if self._browser is not None and self._browser.is_connected():
+            return self._browser
+
+        async with self._lock:
+            if self._browser is not None and self._browser.is_connected():
+                return self._browser
+
+            await self._close_browser_locked()
+            try:
+                from playwright.async_api import async_playwright
+            except Exception as e:
+                raise RuntimeError(
+                    "playwright is not installed or import failed"
+                ) from e
+
+            playwright = await async_playwright().start()
+            try:
+                browser = await playwright.chromium.launch(headless=True)
+            except Exception:
+                await playwright.stop()
+                raise
+            self._playwright = playwright
+            self._browser = browser
+            return browser
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._close_browser_locked()
+
+    async def _wait_for_content(self, page) -> None:
+        timeout_ms = int(self._policy.timeout_s * 1000)
+
+        if self._policy.browser_network_idle_timeout_ms > 0:
+            try:
+                await page.wait_for_load_state(
+                    "networkidle",
+                    timeout=min(
+                        self._policy.browser_network_idle_timeout_ms, timeout_ms
+                    ),
+                )
+            except Exception:
+                pass
+
+        if self._policy.browser_wait_selector:
+            try:
+                await page.wait_for_selector(
+                    self._policy.browser_wait_selector,
+                    state="attached",
+                    timeout=min(
+                        self._policy.browser_wait_selector_timeout_ms, timeout_ms
+                    ),
+                )
+            except Exception:
+                pass
+
+        if self._policy.browser_extra_wait_ms > 0:
+            await page.wait_for_timeout(self._policy.browser_extra_wait_ms)
 
     async def fetch(self, url: str) -> PageFetchResult:
         url = normalize_url(url)
         await validate_url_safe(url, self._policy.safety)
 
+        browser = await self._ensure_browser()
+        context = await browser.new_context(
+            user_agent=self._policy.user_agent,
+            locale=self._policy.locale,
+            viewport={"width": 1366, "height": 768},
+            extra_http_headers={"Accept-Language": self._policy.accept_language},
+        )
+
         try:
-            from playwright.async_api import async_playwright
-        except Exception as e:
-            raise RuntimeError("playwright is not installed or import failed") from e
-
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context()
             page = await context.new_page()
-
-            # 余計なリソースを落とさない（画像/フォント/メディアをブロック）
-            await page.route(
-                "**/*",
-                lambda route, request: asyncio.create_task(
-                    route.abort()
-                    if request.resource_type in {"image", "media", "font"}
-                    else route.continue_()
-                ),
-            )
+            await page.route("**/*", _block_heavy_resources)
 
             resp = await page.goto(
                 url,
-                wait_until="domcontentloaded",
+                wait_until=self._policy.browser_wait_until,
                 timeout=int(self._policy.timeout_s * 1000),
             )
-            # “本文が出るまで”の待ち（サイトにより要調整）
-            try:
-                await page.wait_for_selector("main, article, body", timeout=5_000)
-            except Exception:
-                pass
+            await self._wait_for_content(page)
 
             html = await page.content()
             final_url = page.url
@@ -171,9 +262,11 @@ class BrowserPageFetcher(PageFetcher):
                     content_type = headers.get("content-type")
                 except Exception:
                     pass
-
-            await context.close()
-            await browser.close()
+        finally:
+            try:
+                await context.close()
+            except Exception:
+                pass
 
         if (
             self._policy.require_html

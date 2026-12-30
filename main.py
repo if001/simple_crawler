@@ -8,7 +8,7 @@ from search_scrape.fetchers import (
     BrowserPageFetcher,
     HybridFetcher,
 )
-from search_scrape.extractor import SimpleHtmlCleaner, MarkdownifyConverter
+from search_scrape.extractor import TrafilaturaHtmlCleaner, MarkdownifyConverter
 from search_scrape.pipeline import SearchScrapePipeline, PipelineConfig
 from search_scrape.concurrency import ConcurrencyConfig
 from search_scrape.cache import NegativeCacheConfig
@@ -40,20 +40,23 @@ async def main():
         pipeline = SearchScrapePipeline(
             engine=engine,
             fetcher=fetcher,
-            cleaner=SimpleHtmlCleaner(),
+            cleaner=TrafilaturaHtmlCleaner(),
             converter=MarkdownifyConverter(),
             config=cfg,
         )
 
-        docs = await pipeline.run(
-            SearchQuery(
-                q="python httpx async tutorial",
-                k=10,
-                options=SearchOptions(
-                    region="jp-jp", language="ja", time_range=TimeRange.MONTH
-                ),
+        try:
+            docs = await pipeline.run(
+                SearchQuery(
+                    q="python httpx async tutorial",
+                    k=10,
+                    options=SearchOptions(
+                        region="jp-jp", language="ja", time_range=TimeRange.MONTH
+                    ),
+                )
             )
-        )
+        finally:
+            await browser_fetcher.close()
 
     for d in docs:
         print(d.url, d.title, len(d.markdown))

@@ -1,5 +1,6 @@
 import pytest
-from search_scrape.pipeline import SearchScrapePipeline
+from search_scrape.cache import NegativeCacheConfig
+from search_scrape.pipeline import PipelineConfig, SearchScrapePipeline
 from search_scrape.models import (
     SearchQuery,
     SearchResult,
@@ -23,7 +24,7 @@ class FakeEngine(SearchEngine):
 
 
 class FakeFetcher(PageFetcher):
-    async def fetch(self, url: str):
+    async def fetch_http(self, url: str):
         from search_scrape.models import PageFetchResult
 
         return PageFetchResult(
@@ -33,6 +34,9 @@ class FakeFetcher(PageFetcher):
             "text/html; charset=utf-8",
             "<html><body><main><p>Hello</p></main></body></html>",
         )
+
+    async def fetch_browser(self, url: str):
+        raise RuntimeError("browser is not available")
 
 
 class FakeCleaner(HtmlCleaner):
@@ -46,12 +50,16 @@ class FakeConv(HtmlToMarkdownConverter):
 
 
 @pytest.mark.asyncio
-async def test_dedupe_urls():
+async def test_dedupe_urls(tmp_path):
     p = SearchScrapePipeline(
         engine=FakeEngine(),
         fetcher=FakeFetcher(),
         cleaner=FakeCleaner(),
         converter=FakeConv(),
+        config=PipelineConfig(
+            negative_cache=NegativeCacheConfig(dir_path=str(tmp_path))
+        ),
     )
-    docs = await p.run(SearchQuery("q", 10, SearchOptions()))
+    docs, errors = await p.run(SearchQuery("q", 10, SearchOptions()))
     assert len(docs) == 1
+    assert errors == []

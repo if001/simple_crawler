@@ -211,15 +211,32 @@ class SearchScrapePipeline:
                 logger.warning(
                     f"md min chars {len(md_text)} < {self._cfg.min_markdown_chars}"
                 )
-                page = await self._fetch_by_browser(url)
-                if isinstance(page, ErrorType):
-                    return page
+                try:
+                    browser_page = await self._fetch_by_browser(url)
+                except Exception as e:
+                    logger.error(f"browser error: {e}")
+                    browser_page = None
 
-                title, cleaned_html = self._cleaner.clean(page.html)
-                if not cleaned_html:
-                    logger.warning("not cleaned html")
-                    return ErrorType(status=500, message="extract markdown error")
-                md_text = (self._converter.convert(cleaned_html) or "").strip()
+                if isinstance(browser_page, ErrorType):
+                    # Keep the HTTP result if the browser fallback fails; the
+                    # page may still contain useful short content.
+                    logger.warning(
+                        f"browser fallback failed, using HTTP result: "
+                        f"{browser_page.message}"
+                    )
+                    browser_page = None
+
+                if browser_page is not None:
+                    page = browser_page
+                    title, cleaned_html = self._cleaner.clean(page.html)
+                    if not cleaned_html:
+                        logger.warning("not cleaned html")
+                        return ErrorType(
+                            status=500, message="extract markdown error"
+                        )
+                    md_text = (
+                        self._converter.convert(cleaned_html) or ""
+                    ).strip()
 
             return MarkdownDocument(
                 url=page.final_url,
