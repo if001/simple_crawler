@@ -18,7 +18,8 @@ DuckDuckGo を用いて検索し、取得したページの本文を Markdown �
 * POST `/page` で指定URLの本文のみ取得
 * DuckDuckGo 検索
 * HTTP fetch → 必要に応じて Playwright 昇格（薄いHTML・Markdownに加え、403なども再取得）
-* 本文抽出に trafilatura を使用し、失敗時はヒューリスティックにフォールバック
+* 本文抽出に trafilatura のMarkdown出力を直接使用し、失敗時はヒューリスティックにフォールバック
+* JavaScript必須のシェルページしか取れなかった場合はエラー扱い
 * Playwright のブラウザプロセスと context を再利用し、Cookie等を永続化
 * Bot / 429 / 503 などは一時キャッシュして再アクセスしない
 * 同一ドメインの並列アクセス制限

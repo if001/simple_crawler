@@ -181,3 +181,23 @@ def test_404_does_not_escalate_to_browser(tmp_path):
     assert isinstance(result, ErrorType)
     assert result.status == 404
     assert fetcher.browser_calls == 0
+
+
+def test_js_shell_without_browser_content_returns_error(tmp_path):
+    page = PageFetchResult(
+        requested_url="https://example.com/js-shell",
+        final_url="https://example.com/js-shell",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        html=(
+            "<html><body>We've detected that JavaScript is disabled in this "
+            "browser. Please enable JavaScript to continue.</body></html>"
+        ),
+    )
+    pipeline = _pipeline(tmp_path, page)
+
+    result = asyncio.run(pipeline.fetch_one(page.requested_url))
+
+    assert isinstance(result, ErrorType)
+    assert result.status == 502
+    assert "JavaScript is required" in result.message

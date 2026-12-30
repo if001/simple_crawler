@@ -26,6 +26,12 @@ class HtmlToMarkdownConverter(Protocol):
     def convert(self, html: str) -> str: ...
 
 
+class MarkdownExtractor(Protocol):
+    def extract(self, html: str) -> tuple[str, str]:
+        """return (title, markdown)"""
+        ...
+
+
 # 将来拡張の差し込み口（embedding重複判定、LLM要約など）
 class DocumentPostProcessor(Protocol):
     async def process(

@@ -8,7 +8,7 @@ from search_scrape.fetchers import (
     BrowserPageFetcher,
     HybridFetcher,
 )
-from search_scrape.extractor import TrafilaturaHtmlCleaner, MarkdownifyConverter
+from search_scrape.extractor import TrafilaturaMarkdownExtractor
 from search_scrape.pipeline import SearchScrapePipeline, PipelineConfig
 from search_scrape.concurrency import ConcurrencyConfig
 from search_scrape.cache import NegativeCacheConfig
@@ -40,8 +40,7 @@ async def main():
         pipeline = SearchScrapePipeline(
             engine=engine,
             fetcher=fetcher,
-            cleaner=TrafilaturaHtmlCleaner(),
-            converter=MarkdownifyConverter(),
+            extractor=TrafilaturaMarkdownExtractor(),
             config=cfg,
         )
 

@@ -1,7 +1,10 @@
+import search_scrape.extractor as extractor_module
 from search_scrape.extractor import (
     MarkdownifyConverter,
     SimpleHtmlCleaner,
     TrafilaturaHtmlCleaner,
+    TrafilaturaMarkdownExtractor,
+    normalize_markdown,
 )
 
 
@@ -78,3 +81,49 @@ def test_trafilatura_cleaner_extracts_main_content():
     assert "https://example.com/reference" in markdown
     assert "site menu" not in markdown
     assert "site footer" not in markdown
+
+
+CODE_HTML = """
+<html><head><title>Doc</title></head><body>
+<nav>site menu</nav>
+<article>
+<h1>Run example</h1>
+<p>Use <code>asyncio.run()</code> to execute the program.</p>
+<pre><code>async def main():
+    await asyncio.sleep(1)
+</code></pre>
+<p>This second paragraph exists so the sample is long enough for the main
+content extractor to identify the article reliably.</p>
+</article>
+<footer>site footer</footer>
+</body></html>
+"""
+
+
+def test_trafilatura_markdown_extractor_preserves_code_blocks():
+    title, markdown = TrafilaturaMarkdownExtractor().extract(CODE_HTML)
+
+    assert title == "Doc"
+    assert "`asyncio.run()`" in markdown
+    assert "```" in markdown
+    assert "async def main():" in markdown
+    assert "site menu" not in markdown
+    assert "site footer" not in markdown
+
+
+def test_trafilatura_markdown_extractor_falls_back(monkeypatch):
+    monkeypatch.setattr(extractor_module.trafilatura, "extract", lambda *a, **k: None)
+
+    title, markdown = TrafilaturaMarkdownExtractor().extract(CODE_HTML)
+
+    assert title == "Doc"
+    assert "Run example" in markdown
+
+
+def test_normalize_markdown_preserves_blank_lines_inside_code_fence():
+    text = "a\n\n\n\nb\n\n```\nx\n\n\ny\n```\n\n\n\nz"
+
+    normalized = normalize_markdown(text)
+
+    assert "a\n\nb" in normalized
+    assert "x\n\n\ny" in normalized

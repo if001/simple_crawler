@@ -6,7 +6,7 @@ from typing import Iterator, Optional
 from bs4 import BeautifulSoup, Tag
 from markdownify import markdownify as md
 
-from .interfaces import HtmlCleaner, HtmlToMarkdownConverter
+from .interfaces import HtmlCleaner, HtmlToMarkdownConverter, MarkdownExtractor
 
 try:  # trafilatura is optional at import time so tests can still use the fallback
     import trafilatura
@@ -220,13 +220,100 @@ class TrafilaturaHtmlCleaner(HtmlCleaner):
         return self._fallback.clean(html)
 
 
+class HtmlMarkdownExtractor(MarkdownExtractor):
+    """Adapter that preserves the legacy cleaner + converter pipeline."""
+
+    def __init__(
+        self,
+        cleaner: HtmlCleaner,
+        converter: HtmlToMarkdownConverter,
+    ) -> None:
+        self._cleaner = cleaner
+        self._converter = converter
+
+    def extract(self, html: str) -> tuple[str, str]:
+        title, cleaned_html = self._cleaner.clean(html)
+        if not cleaned_html:
+            return title, ""
+        return title, (self._converter.convert(cleaned_html) or "").strip()
+
+
+class TrafilaturaMarkdownExtractor(MarkdownExtractor):
+    """Return trafilatura's Markdown directly, with a heuristic HTML fallback."""
+
+    def __init__(
+        self,
+        *,
+        include_links: bool = True,
+        include_tables: bool = True,
+        fallback: Optional[MarkdownExtractor] = None,
+    ) -> None:
+        self._include_links = include_links
+        self._include_tables = include_tables
+        self._fallback = fallback or HtmlMarkdownExtractor(
+            SimpleHtmlCleaner(include_links=include_links),
+            MarkdownifyConverter(),
+        )
+
+    def extract(self, html: str) -> tuple[str, str]:
+        title = _extract_title(BeautifulSoup(html, "html.parser"))
+
+        markdown = None
+        if trafilatura is not None:
+            try:
+                markdown = trafilatura.extract(
+                    html,
+                    output_format="markdown",
+                    include_links=self._include_links,
+                    include_images=False,
+                    include_tables=self._include_tables,
+                    include_comments=False,
+                )
+            except Exception:
+                markdown = None
+
+        if markdown and markdown.strip():
+            return title, normalize_markdown(markdown)
+        return self._fallback.extract(html)
+
+
 class MarkdownifyConverter(HtmlToMarkdownConverter):
     def convert(self, html: str) -> str:
         return normalize_markdown(md(html, heading_style="ATX"))
 
 
+_FENCE_PATTERN = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
 def normalize_markdown(text: str) -> str:
-    text = text.replace("\r\n", "\n")
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    """Normalize spacing outside fenced code blocks without altering code."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    fence = None
+    for line in text.split("\n"):
+        match = _FENCE_PATTERN.match(line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = marker
+                out.append(line.rstrip())
+                continue
+            if marker[0] == fence[0] and len(marker) >= len(fence):
+                fence = None
+                out.append(line.rstrip())
+                continue
+
+        if fence is not None:
+            out.append(line)
+            continue
+
+        line = line.rstrip()
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        out.append(line)
+
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out).strip()

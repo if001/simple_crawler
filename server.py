@@ -22,7 +22,7 @@ from search_scrape.fetchers import (
     BrowserPageFetcher,
     HybridFetcher,
 )
-from search_scrape.extractor import TrafilaturaHtmlCleaner, MarkdownifyConverter
+from search_scrape.extractor import TrafilaturaMarkdownExtractor
 from search_scrape.pipeline import SearchScrapePipeline, PipelineConfig
 from search_scrape.concurrency import ConcurrencyConfig
 from search_scrape.cache import NegativeCacheConfig
@@ -217,8 +217,8 @@ def _build_fetch_policy() -> FetchPolicy:
     )
 
 
-def _build_cleaner() -> TrafilaturaHtmlCleaner:
-    return TrafilaturaHtmlCleaner(
+def _build_extractor() -> TrafilaturaMarkdownExtractor:
+    return TrafilaturaMarkdownExtractor(
         include_links=_env_bool("EXTRACT_INCLUDE_LINKS", True)
     )
 
@@ -268,8 +268,7 @@ async def startup() -> None:
     _pipeline = SearchScrapePipeline(
         engine=engine,
         fetcher=hybrid_fetcher,
-        cleaner=_build_cleaner(),
-        converter=MarkdownifyConverter(),
+        extractor=_build_extractor(),
         config=cfg,
         post_processor=None,  # 将来拡張
     )
@@ -393,8 +392,7 @@ async def search(req: SearchRequest) -> SearchResponse:
         pipeline = SearchScrapePipeline(
             engine=engine,
             fetcher=hybrid_fetcher,
-            cleaner=_build_cleaner(),
-            converter=MarkdownifyConverter(),
+            extractor=_build_extractor(),
             config=_pipeline._cfg,  # 既存設定を流用（軽量）
             post_processor=None,
         )

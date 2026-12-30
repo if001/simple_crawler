@@ -7,8 +7,10 @@ from .interfaces import (
     SearchEngine,
     HtmlCleaner,
     HtmlToMarkdownConverter,
+    MarkdownExtractor,
     DocumentPostProcessor,
 )
+from .extractor import HtmlMarkdownExtractor
 from .models import MarkdownDocument, PageFetchResult, SearchQuery, ErrorType
 from .url_utils import normalize_url, dedupe_urls
 
@@ -21,6 +23,18 @@ from logging import getLogger, basicConfig, INFO
 
 basicConfig(format="%(name)s [%(levelname)s]: %(message)s")
 logger = getLogger(__name__)
+
+_JS_SHELL_MARKERS = (
+    "javascript is disabled in this browser",
+    "javascript is not available",
+    "please enable javascript",
+    "enable javascript and cookies",
+    "enable javascript to continue",
+    "you need to enable javascript",
+    "this site requires javascript",
+    "javascript is required to",
+    "javascript must be enabled",
+)
 
 _HTTP_ERROR_MESSAGES = {
     400: "bad request",
@@ -58,7 +72,7 @@ class PipelineConfig:
     # 200でも “中身が薄い” なら browser 昇格の候補
     min_html_chars_for_browser_escalation: int = 2_000
 
-    # 変換後が短すぎるものは捨てる
+    # 抽出後のMarkdownが短い場合は browser 再取得の候補
     min_markdown_chars: int = 400
 
     # このステータス（403など）でHTTP取得に失敗した場合、Playwrightで再取得する
@@ -75,21 +89,35 @@ class SearchScrapePipeline:
         *,
         engine: SearchEngine,
         fetcher: HybridFetcher,  # ← HybridFetcherを前提に（HTTP/Browserを明示的に使う）
-        cleaner: HtmlCleaner,
-        converter: HtmlToMarkdownConverter,
+        extractor: Optional[MarkdownExtractor] = None,
+        cleaner: Optional[HtmlCleaner] = None,
+        converter: Optional[HtmlToMarkdownConverter] = None,
         config: PipelineConfig = PipelineConfig(),
         post_processor: Optional[DocumentPostProcessor] = None,
     ) -> None:
         self._engine = engine
         self._fetcher = fetcher
-        self._cleaner = cleaner
-        self._converter = converter
+        if extractor is None:
+            if cleaner is None or converter is None:
+                raise ValueError(
+                    "either extractor or both cleaner and converter must be provided"
+                )
+            extractor = HtmlMarkdownExtractor(cleaner, converter)
+        self._extractor = extractor
         self._cfg = config
         self._post = post_processor
 
         self._limiter = DomainLimiter(config.concurrency)
         self._neg_cache = NegativeCacheStore(config.negative_cache)
         self._bot = HttpBotDetector(config.bot_detection)
+
+    def _extract_content(self, html: str) -> tuple[str, str]:
+        title, markdown = self._extractor.extract(html)
+        return title, (markdown or "").strip()
+
+    def _looks_like_js_shell(self, markdown: str) -> bool:
+        lowered = markdown.lower()
+        return any(marker in lowered for marker in _JS_SHELL_MARKERS)
 
     async def _fetch_by_browser(self, url: str) -> MarkdownDocument | ErrorType:
         logger.info(f"browser fetch: {url}")
@@ -239,14 +267,12 @@ class SearchScrapePipeline:
                     page_from_browser = True
 
             # 7) 抽出 → markdown
-            title, cleaned_html = self._cleaner.clean(page.html)
-            if not cleaned_html:
-                logger.warning("not cleaned html")
+            title, md_text = self._extract_content(page.html)
+            if not md_text:
+                logger.warning("empty markdown")
                 return ErrorType(status=500, message="extract markdown error")
 
             logger.info(f"fetch {url}")
-            ## browser fetch
-            md_text = (self._converter.convert(cleaned_html) or "").strip()
             if (
                 not page_from_browser
                 and len(md_text) < self._cfg.min_markdown_chars
@@ -257,15 +283,25 @@ class SearchScrapePipeline:
                 browser_page = await self._fetch_browser_or_none(url)
                 if browser_page is not None:
                     page = browser_page
-                    title, cleaned_html = self._cleaner.clean(page.html)
-                    if not cleaned_html:
-                        logger.warning("not cleaned html")
+                    title, md_text = self._extract_content(page.html)
+                    if not md_text:
+                        logger.warning("empty markdown")
                         return ErrorType(
                             status=500, message="extract markdown error"
                         )
-                    md_text = (
-                        self._converter.convert(cleaned_html) or ""
-                    ).strip()
+
+            if (
+                len(md_text) < self._cfg.min_markdown_chars
+                and self._looks_like_js_shell(md_text)
+            ):
+                logger.warning(f"javascript shell page: {url}")
+                return ErrorType(
+                    status=502,
+                    message=(
+                        "JavaScript is required, but browser rendering did not "
+                        "produce usable content"
+                    ),
+                )
 
             return MarkdownDocument(
                 url=page.final_url,
