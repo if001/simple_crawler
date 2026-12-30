@@ -13,7 +13,9 @@ DuckDuckGo を用いて検索し、取得したページの本文を Markdown �
 # 機能
 
 * 検索 → ページ取得 → 本文抽出 → Markdown 変換
-* POST `/search` で query を受け取り結果を返却
+* POST `/search` で検索と本文取得を一括実行
+* POST `/list` で検索結果の一覧のみ取得
+* POST `/page` で指定URLの本文のみ取得
 * DuckDuckGo 検索
 * HTTP fetch → 必要に応じて Playwright 昇格
 * Bot / 429 / 503 などは一時キャッシュして再アクセスしない
@@ -45,7 +47,7 @@ docker run --rm -p 8000:8000 search-scrape-server
 
 ## POST /search
 
-検索を実行します。
+クエリで検索し、取得した各ページの本文を Markdown で返します。
 
 ### request
 
@@ -54,18 +56,20 @@ docker run --rm -p 8000:8000 search-scrape-server
   "q": "python httpx tutorial",
   "k": 5,
   "region": "jp-jp",
+  "language": "en",
   "time_range": "m",
   "enable_browser": true
 }
 ```
 
-| field          | type   | description         |
-| -------------- | ------ | ------------------- |
-| q              | string | 検索クエリ               |
-| k              | int    | 取得件数（1–50）          |
-| region         | string | DuckDuckGo region   |
-| time_range     | string | any / d / w / m / y |
-| enable_browser | bool   | Playwright 昇格を許可    |
+| field          | type   | description                           |
+| -------------- | ------ | ------------------------------------- |
+| q              | string | 検索クエリ                                 |
+| k              | int    | 取得件数（1–50）                            |
+| region         | string | DuckDuckGo region（default: `jp-jp`）    |
+| language       | string | 言語ヒント（エンジン依存、省略可）                     |
+| time_range     | string | any / d / w / m / y                   |
+| enable_browser | bool   | Playwright 昇格を許可（default: `true`）       |
 
 ---
 
@@ -77,17 +81,151 @@ docker run --rm -p 8000:8000 search-scrape-server
   "k": 5,
   "docs": [
     {
-      "url": "...",
-      "title": "...",
-      "markdown": "..."
+      "url": "https://example.com/...",
+      "title": "Example",
+      "markdown": "# ..."
     }
   ]
 }
 ```
 
+* `docs`: 取得に成功したページの本文（Markdown）
+* 取得できなかったページは結果に含まれません
+* 取得対象のページが1件も取得できなかった場合は HTTP 500（検索結果自体が0件の場合は空の `docs` を返します）
+
 ---
 
-# curl example
+## POST /list
+
+検索結果の一覧（URL・タイトル・スニペット）のみを返します。
+`/search` からページ本文の取得を除いたエンドポイントです。
+
+### request
+
+```json
+{
+  "q": "python httpx tutorial",
+  "k": 5,
+  "region": "jp-jp",
+  "language": "en",
+  "time_range": "m"
+}
+```
+
+| field      | type   | description                        |
+| ---------- | ------ | ---------------------------------- |
+| q          | string | 検索クエリ                              |
+| k          | int    | 取得件数（1–50）                         |
+| region     | string | DuckDuckGo region（default: `jp-jp`） |
+| language   | string | 言語ヒント（エンジン依存、省略可）                  |
+| time_range | string | any / d / w / m / y                |
+
+---
+
+### response
+
+```json
+{
+  "query": "python httpx tutorial",
+  "k": 5,
+  "results": [
+    {
+      "rank": 1,
+      "title": "Example",
+      "url": "https://example.com/...",
+      "snippet": "...",
+      "published_date": "2026-12-01"
+    }
+  ]
+}
+```
+
+| field          | type          | description                            |
+| -------------- | ------------- | -------------------------------------- |
+| rank           | int           | 検索結果の順位                                |
+| title          | string        | ページタイトル                                |
+| url            | string        | ページURL                                 |
+| snippet        | string \| null | スニペット（取得できない場合は `null`）                 |
+| published_date | string \| null | 公開日（取得できない場合は `null`）                  |
+
+検索先への送信回数が上限を超えた場合は HTTP 429、`Retry-After` ヘッダー、
+`{"detail": {"code": "SEARCH_LOCAL_RATE_LIMITED", "message": "..."}}` を返します。
+この上限は `/list` と `/search` で共有されます。
+
+---
+
+## POST /page
+
+URL を直接指定してページの本文を取得し、Markdown で返します。
+複数の URL はカンマ区切りで指定できます。
+
+### request
+
+```json
+{
+  "urls": "https://example.com/a,https://example.com/b"
+}
+```
+
+| field | type   | description                     |
+| ----- | ------ | ------------------------------- |
+| urls  | string | 取得するURL（カンマ区切りで複数指定可）            |
+
+---
+
+### response
+
+一部の URL が取得できなかった場合も HTTP 200 を返し、
+成功した本文を `docs`、失敗した内容を `errors` に返します。
+
+```json
+{
+  "docs": [
+    {
+      "url": "https://example.com/a",
+      "title": "Example",
+      "markdown": "# ..."
+    }
+  ],
+  "errors": [
+    {
+      "url": "https://example.com/b",
+      "code": "UPSTREAM_ACCESS_DENIED",
+      "status_code": 403,
+      "message": "access denied (upstream may be blocking automated access)"
+    }
+  ]
+}
+```
+
+| field           | type   | description                                                |
+| --------------- | ------ | ---------------------------------------------------------- |
+| docs            | array  | 取得に成功したページ（`url`, `title`, `markdown`）                       |
+| errors          | array  | 取得に失敗したページ（`url`, `code`, `status_code`, `message`）        |
+| errors[].code   | string | 失敗理由のコード（例: `PAGE_NOT_FOUND`, `UPSTREAM_ACCESS_DENIED`）      |
+
+すべての URL の取得に失敗した場合は、HTTP エラーステータスと以下の形式で返します。
+
+```json
+{
+  "detail": {
+    "code": "PAGE_FETCH_FAILED",
+    "message": "Failed to fetch 1 of 1 requested page(s).",
+    "errors": [
+      {
+        "url": "https://example.com/b",
+        "code": "PAGE_NOT_FOUND",
+        "status_code": 404,
+        "message": "not found"
+      }
+    ]
+  }
+}
+```
+
+---
+
+# curl examples
 
 ```bash
 curl -X POST http://localhost:8000/search \
@@ -95,6 +233,23 @@ curl -X POST http://localhost:8000/search \
   -d '{
     "q": "python httpx tutorial",
     "k": 5
+  }'
+```
+
+```bash
+curl -X POST http://localhost:8000/list \
+  -H "content-type: application/json" \
+  -d '{
+    "q": "python httpx tutorial",
+    "k": 5
+  }'
+```
+
+```bash
+curl -X POST http://localhost:8000/page \
+  -H "content-type: application/json" \
+  -d '{
+    "urls": "https://example.com/a,https://example.com/b"
   }'
 ```
 
@@ -164,10 +319,12 @@ uv run uvicorn main:app --reload
 
 ```
 client
-  ↓ POST /search
+  ↓ POST /search : 検索 → 本文取得
+  ↓ POST /list   : 検索のみ
+  ↓ POST /page   : 指定URLの本文取得
 server
-  ↓ DuckDuckGo search
-  ↓ fetch (httpx)
+  ↓ DuckDuckGo search          (/search, /list)
+  ↓ fetch (httpx)              (/search, /page)
      ↓ bot / non-200 → cache → skip
      ↓ HTML ok → extract
      ↓ small → playwright escalation
@@ -192,13 +349,4 @@ server
 .negcache/
 ```
 
-TTL 経過後は再アクセス可能になります。
-
-
-
-server.pyでは、/searchエンドポイントが存在します。
-queryで検索し、取得したlistに対して、各ページの内容をfetchしmarkdownのlistで返す実装です。
-
-/listエンドポイントを追加してください。
-/searchのうち、listを取得する機能のみのものを取り出したものです。
-url, title, snippet
+TTL 経過後は再アクセス可能になります。一部の URL だけ失敗した場合も、失敗した URL はこの対象になります。
