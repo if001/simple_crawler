@@ -21,6 +21,24 @@ class StaticHttpFetcher:
         raise RuntimeError("browser is not available")
 
 
+class EscalatingFetcher:
+    def __init__(self, http_page, browser_page=None):
+        self.http_page = http_page
+        self.browser_page = browser_page
+        self.http_calls = 0
+        self.browser_calls = 0
+
+    async def fetch_http(self, url):
+        self.http_calls += 1
+        return self.http_page
+
+    async def fetch_browser(self, url):
+        self.browser_calls += 1
+        if self.browser_page is None:
+            raise RuntimeError("browser is not available")
+        return self.browser_page
+
+
 class IdentityCleaner:
     def clean(self, html):
         return ("title", html)
@@ -31,10 +49,10 @@ class IdentityConverter:
         return html
 
 
-def _pipeline(tmp_path, page):
+def _pipeline_with_fetcher(tmp_path, fetcher):
     return SearchScrapePipeline(
         engine=NoopEngine(),
-        fetcher=StaticHttpFetcher(page),
+        fetcher=fetcher,
         cleaner=IdentityCleaner(),
         converter=IdentityConverter(),
         config=PipelineConfig(
@@ -43,6 +61,10 @@ def _pipeline(tmp_path, page):
             )
         ),
     )
+
+
+def _pipeline(tmp_path, page):
+    return _pipeline_with_fetcher(tmp_path, StaticHttpFetcher(page))
 
 
 def test_403_reports_access_denied_and_is_negative_cached(tmp_path):
@@ -103,3 +125,59 @@ def test_short_http_page_survives_browser_fallback_failure(tmp_path):
 
     assert isinstance(result, MarkdownDocument)
     assert "short but useful content" in result.markdown
+
+def test_403_escalates_to_browser_and_succeeds(tmp_path):
+    http_page = PageFetchResult(
+        requested_url="https://example.com/challenge",
+        final_url="https://example.com/challenge",
+        status_code=403,
+        content_type="text/html; charset=utf-8",
+        html="<html><body>Enable JavaScript and cookies to continue</body></html>",
+    )
+    browser_page = PageFetchResult(
+        requested_url=http_page.requested_url,
+        final_url=http_page.requested_url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        html="<main><p>real article content</p></main>",
+    )
+    fetcher = EscalatingFetcher(http_page, browser_page)
+    pipeline = _pipeline_with_fetcher(tmp_path, fetcher)
+
+    async def run():
+        result = await pipeline.fetch_one(http_page.requested_url)
+        cached = pipeline._neg_cache.get(http_page.requested_url)
+        return result, cached
+
+    result, cached = asyncio.run(run())
+
+    assert isinstance(result, MarkdownDocument)
+    assert "real article content" in result.markdown
+    assert fetcher.http_calls == 1
+    assert fetcher.browser_calls == 1
+    assert cached is None
+
+
+def test_404_does_not_escalate_to_browser(tmp_path):
+    http_page = PageFetchResult(
+        requested_url="https://example.com/missing",
+        final_url="https://example.com/missing",
+        status_code=404,
+        content_type="text/html; charset=utf-8",
+        html="<html><body>not found</body></html>",
+    )
+    browser_page = PageFetchResult(
+        requested_url=http_page.requested_url,
+        final_url=http_page.requested_url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        html="<main><p>browser content</p></main>",
+    )
+    fetcher = EscalatingFetcher(http_page, browser_page)
+    pipeline = _pipeline_with_fetcher(tmp_path, fetcher)
+
+    result = asyncio.run(pipeline.fetch_one(http_page.requested_url))
+
+    assert isinstance(result, ErrorType)
+    assert result.status == 404
+    assert fetcher.browser_calls == 0

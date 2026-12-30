@@ -9,7 +9,7 @@ from .interfaces import (
     HtmlToMarkdownConverter,
     DocumentPostProcessor,
 )
-from .models import MarkdownDocument, SearchQuery, ErrorType
+from .models import MarkdownDocument, PageFetchResult, SearchQuery, ErrorType
 from .url_utils import normalize_url, dedupe_urls
 
 from .concurrency import ConcurrencyConfig, DomainLimiter
@@ -60,6 +60,9 @@ class PipelineConfig:
 
     # 変換後が短すぎるものは捨てる
     min_markdown_chars: int = 400
+
+    # このステータス（403など）でHTTP取得に失敗した場合、Playwrightで再取得する
+    browser_escalation_statuses: tuple[int, ...] = (403,)
 
     negative_cache: NegativeCacheConfig = NegativeCacheConfig(ttl_seconds=60 * 30)
 
@@ -128,6 +131,23 @@ class SearchScrapePipeline:
             )
         return page
 
+    async def _fetch_browser_or_none(self, url: str) -> PageFetchResult | None:
+        try:
+            page = await self._fetch_by_browser(url)
+        except Exception as e:
+            logger.error(f"browser error: {e}")
+            return None
+        if isinstance(page, ErrorType):
+            logger.warning(f"browser fallback failed: {page.message}")
+            return None
+        return page
+
+    def _should_try_browser_for_status(self, page: PageFetchResult) -> bool:
+        if page.status_code not in self._cfg.browser_escalation_statuses:
+            return False
+        ct = (page.content_type or "").lower()
+        return not ct or "text/html" in ct or "application/xhtml" in ct
+
     async def fetch_one(self, url: str) -> MarkdownDocument | ErrorType:
         # 1) negative cache チェック（再アクセスしない）
         cached = self._neg_cache.get(url)
@@ -145,8 +165,20 @@ class SearchScrapePipeline:
         try:
             # 2) まずHTTPで取得
             page = await self._fetcher.fetch_http(url)
+            page_from_browser = False
 
-            # 3) 200以外は negative cache に入れて終了
+            # 3) 403など、ブラウザで再取得すると改善し得るステータスは
+            #    先にPlaywrightを試す（negative cacheにはまだ入れない）
+            if page.status_code != 200 and self._should_try_browser_for_status(page):
+                logger.info(
+                    f"browser escalation for HTTP {page.status_code}: {url}"
+                )
+                browser_page = await self._fetch_browser_or_none(url)
+                if browser_page is not None:
+                    page = browser_page
+                    page_from_browser = True
+
+            # 4) 200以外は negative cache に入れて終了
             if page.status_code != 200:
                 logger.warning(f"not200, {page.status_code}: {url}")
                 bot_reason = self._bot.detect(page)
@@ -189,14 +221,22 @@ class SearchScrapePipeline:
                     )
 
             # 6) 本文抽出前の “薄いHTML” なら browser昇格（可能なら）
-            if len(page.html or "") < self._cfg.min_html_chars_for_browser_escalation:
+            if (
+                not page_from_browser
+                and len(page.html or "")
+                < self._cfg.min_html_chars_for_browser_escalation
+            ):
                 try:
-                    page = await self._fetch_by_browser(url)
-                    if isinstance(page, ErrorType):
-                        return page
+                    browser_page = await self._fetch_by_browser(url)
                 except Exception as e:
                     logger.error(f"browser error: {e}")
-                    pass
+                    browser_page = None
+
+                if isinstance(browser_page, ErrorType):
+                    return browser_page
+                if browser_page is not None:
+                    page = browser_page
+                    page_from_browser = True
 
             # 7) 抽出 → markdown
             title, cleaned_html = self._cleaner.clean(page.html)
@@ -207,25 +247,14 @@ class SearchScrapePipeline:
             logger.info(f"fetch {url}")
             ## browser fetch
             md_text = (self._converter.convert(cleaned_html) or "").strip()
-            if len(md_text) < self._cfg.min_markdown_chars:
+            if (
+                not page_from_browser
+                and len(md_text) < self._cfg.min_markdown_chars
+            ):
                 logger.warning(
                     f"md min chars {len(md_text)} < {self._cfg.min_markdown_chars}"
                 )
-                try:
-                    browser_page = await self._fetch_by_browser(url)
-                except Exception as e:
-                    logger.error(f"browser error: {e}")
-                    browser_page = None
-
-                if isinstance(browser_page, ErrorType):
-                    # Keep the HTTP result if the browser fallback fails; the
-                    # page may still contain useful short content.
-                    logger.warning(
-                        f"browser fallback failed, using HTTP result: "
-                        f"{browser_page.message}"
-                    )
-                    browser_page = None
-
+                browser_page = await self._fetch_browser_or_none(url)
                 if browser_page is not None:
                     page = browser_page
                     title, cleaned_html = self._cleaner.clean(page.html)

@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -19,6 +20,7 @@ class FakePage:
         self._url = "https://example.com/final"
         self.calls = []
         self.route_handler = None
+        self.closed = False
 
     async def route(self, pattern, handler):
         self.route_handler = handler
@@ -41,6 +43,9 @@ class FakePage:
     async def content(self):
         return "<html><body>rendered</body></html>"
 
+    async def close(self):
+        self.closed = True
+
     @property
     def url(self):
         return self._url
@@ -54,6 +59,10 @@ class FakeContext:
 
     async def new_page(self):
         return self.page
+
+    async def storage_state(self, path=None):
+        if path is not None:
+            Path(path).write_text('{"cookies": [], "origins": []}')
 
     async def close(self):
         self.closed = True
@@ -108,7 +117,8 @@ def test_browser_fetch_uses_policy_and_waits_for_content(monkeypatch):
     assert "rendered" in result.html
 
     context = browser.contexts[0]
-    assert context.closed is True
+    assert context.closed is False
+    assert page.closed is True
     assert context.options["user_agent"] == "test-ua"
     assert context.options["locale"] == "en-US"
     assert context.options["extra_http_headers"] == {"Accept-Language": "en"}
@@ -121,7 +131,7 @@ def test_browser_fetch_uses_policy_and_waits_for_content(monkeypatch):
     ]
 
 
-def test_browser_fetch_closes_context_on_error(monkeypatch):
+def test_browser_fetch_closes_page_on_error(monkeypatch):
     _no_safety_check(monkeypatch)
     page = FakePage(goto_error=RuntimeError("navigation failed"))
     browser = FakeBrowser(page)
@@ -135,7 +145,45 @@ def test_browser_fetch_closes_context_on_error(monkeypatch):
     with pytest.raises(RuntimeError, match="navigation failed"):
         asyncio.run(fetcher.fetch("https://example.com/page"))
 
-    assert browser.contexts[0].closed is True
+    assert page.closed is True
+    assert browser.contexts[0].closed is False
+
+
+def test_browser_context_is_reused(monkeypatch):
+    _no_safety_check(monkeypatch)
+    page = FakePage()
+    browser = FakeBrowser(page)
+    fetcher = BrowserPageFetcher(FetchPolicy())
+
+    async def run():
+        first = await fetcher._ensure_context(browser)
+        second = await fetcher._ensure_context(browser)
+        return first, second
+
+    first, second = asyncio.run(run())
+
+    assert first is second
+    assert len(browser.contexts) == 1
+
+
+def test_browser_storage_state_is_loaded_and_saved(monkeypatch, tmp_path):
+    _no_safety_check(monkeypatch)
+    state_path = tmp_path / "state.json"
+    state_path.write_text('{"cookies": [], "origins": []}')
+    page = FakePage()
+    browser = FakeBrowser(page)
+    fetcher = BrowserPageFetcher(
+        FetchPolicy(browser_storage_state=str(state_path))
+    )
+
+    async def run():
+        context = await fetcher._ensure_context(browser)
+        await fetcher._save_storage_state(context)
+
+    asyncio.run(run())
+
+    assert browser.contexts[0].options["storage_state"] == str(state_path)
+    assert state_path.is_file()
 
 
 class FakeBrowserHandle:

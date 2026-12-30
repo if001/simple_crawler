@@ -1,9 +1,11 @@
 from __future__ import annotations
 import asyncio
+import ipaddress
+import logging
 import socket
 import urllib.parse
-import ipaddress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -18,6 +20,8 @@ from .url_utils import (
     normalize_url,
 )
 # from .fetchers import validate_url_safe
+
+logger = logging.getLogger(__name__)
 
 
 class UrlSafetyError(RuntimeError):
@@ -96,6 +100,10 @@ class FetchPolicy:
     browser_wait_selector_timeout_ms: int = 2_000
     browser_extra_wait_ms: int = 250
 
+    # Optional Playwright storage-state JSON.  When set, cookies and
+    # localStorage are loaded at startup and saved after each fetch.
+    browser_storage_state: Optional[str] = None
+
 
 class HttpxPageFetcher(PageFetcher):
     def __init__(
@@ -147,18 +155,29 @@ async def _block_heavy_resources(route, request) -> None:
 class BrowserPageFetcher(PageFetcher):
     """
     Playwrightでレンダリング後HTMLを取得。
-    ブラウザはプロセス内で再利用し、取得ごとにcontextだけ作り直す。
+    ブラウザとcontextはプロセス内で再利用し、取得ごとにpageだけ作り直す。
+    browser_storage_state が指定されている場合はCookie等を永続化する。
     """
 
     def __init__(self, policy: FetchPolicy = FetchPolicy()) -> None:
         self._policy = policy
         self._playwright = None
         self._browser = None
+        self._context = None
         self._lock = asyncio.Lock()
+        self._state_lock = asyncio.Lock()
+        state_path = self._policy.browser_storage_state
+        self._state_path = Path(state_path).expanduser() if state_path else None
 
     async def _close_browser_locked(self) -> None:
+        context, self._context = self._context, None
         browser, self._browser = self._browser, None
         playwright, self._playwright = self._playwright, None
+        if context is not None:
+            try:
+                await context.close()
+            except Exception:
+                pass
         if browser is not None:
             try:
                 await browser.close()
@@ -196,8 +215,59 @@ class BrowserPageFetcher(PageFetcher):
             self._browser = browser
             return browser
 
+    async def _ensure_context(self, browser):
+        if self._context is not None:
+            return self._context
+
+        async with self._lock:
+            if self._context is not None:
+                return self._context
+
+            options = {
+                "user_agent": self._policy.user_agent,
+                "locale": self._policy.locale,
+                "viewport": {"width": 1366, "height": 768},
+                "extra_http_headers": {
+                    "Accept-Language": self._policy.accept_language
+                },
+            }
+            if self._state_path is not None and self._state_path.is_file():
+                try:
+                    context = await browser.new_context(
+                        storage_state=str(self._state_path), **options
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to load browser storage state %s: %s",
+                        self._state_path,
+                        e,
+                    )
+                    context = await browser.new_context(**options)
+            else:
+                context = await browser.new_context(**options)
+            self._context = context
+            return context
+
+    async def _save_storage_state(self, context=None) -> None:
+        if self._state_path is None:
+            return
+        context = context or self._context
+        if context is None:
+            return
+        async with self._state_lock:
+            try:
+                self._state_path.parent.mkdir(parents=True, exist_ok=True)
+                await context.storage_state(path=str(self._state_path))
+            except Exception as e:
+                logger.warning(
+                    "Failed to save browser storage state %s: %s",
+                    self._state_path,
+                    e,
+                )
+
     async def close(self) -> None:
         async with self._lock:
+            await self._save_storage_state(self._context)
             await self._close_browser_locked()
 
     async def _wait_for_content(self, page) -> None:
@@ -234,13 +304,9 @@ class BrowserPageFetcher(PageFetcher):
         await validate_url_safe(url, self._policy.safety)
 
         browser = await self._ensure_browser()
-        context = await browser.new_context(
-            user_agent=self._policy.user_agent,
-            locale=self._policy.locale,
-            viewport={"width": 1366, "height": 768},
-            extra_http_headers={"Accept-Language": self._policy.accept_language},
-        )
+        context = await self._ensure_context(browser)
 
+        page = None
         try:
             page = await context.new_page()
             await page.route("**/*", _block_heavy_resources)
@@ -263,10 +329,12 @@ class BrowserPageFetcher(PageFetcher):
                 except Exception:
                     pass
         finally:
-            try:
-                await context.close()
-            except Exception:
-                pass
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+            await self._save_storage_state(context)
 
         if (
             self._policy.require_html

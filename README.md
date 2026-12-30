@@ -17,9 +17,9 @@ DuckDuckGo を用いて検索し、取得したページの本文を Markdown �
 * POST `/list` で検索結果の一覧のみ取得
 * POST `/page` で指定URLの本文のみ取得
 * DuckDuckGo 検索
-* HTTP fetch → 必要に応じて Playwright 昇格
+* HTTP fetch → 必要に応じて Playwright 昇格（薄いHTML・Markdownに加え、403なども再取得）
 * 本文抽出に trafilatura を使用し、失敗時はヒューリスティックにフォールバック
-* Playwright のブラウザプロセスを再利用し、取得ごとに context を分離
+* Playwright のブラウザプロセスと context を再利用し、Cookie等を永続化
 * Bot / 429 / 503 などは一時キャッシュして再アクセスしない
 * 同一ドメインの並列アクセス制限
 
@@ -278,9 +278,14 @@ curl -X POST http://localhost:8000/page \
 | BROWSER_WAIT_SELECTOR  | article, main, [role='main'] | 本文コンテナを待つセレクタ（空で無効） |
 | BROWSER_WAIT_SELECTOR_TIMEOUT_MS | 2000 | 本文コンテナを待つ上限（ミリ秒） |
 | BROWSER_EXTRA_WAIT_MS  | 250       | 読み込み後の追加待機（ミリ秒） |
+| BROWSER_ESCALATE_STATUSES | 403     | このHTTPステータスはPlaywrightで再取得（カンマ区切り、空で無効） |
+| BROWSER_STATE_PATH     | .browser-state.json | Playwrightのstorage state（Cookie等）保存先（空で無効） |
 | EXTRACT_INCLUDE_LINKS  | true      | 本文中のリンクをMarkdownに残すか |
 | BRAVE_SEARCH_API_KEY   | 未設定    | DuckDuckGo 失敗時に使用する Brave Search API キー |
 | SEARCH_REQUESTS_PER_MINUTE | 30 | 検索先への送信回数の上限（1分間、1以上） |
+
+`BROWSER_STATE_PATH` に保存される storage state には Cookie や localStorage が含まれます。取り扱いには注意してください。
+`BROWSER_ESCALATE_STATUSES` の既定値は `403` です。429 はレート制限なので対象外にしていますが、Cloudflare の 503 なども試したい場合は `403,503` のように指定できます。
 
 `BRAVE_SEARCH_API_KEY` は環境変数、または起動ディレクトリの `.env` に設定できます（`.env.example` 参照）。
 既存の環境変数が `.env` より優先されます。Docker では `--env-file .env` を指定してください。
@@ -337,6 +342,7 @@ client
 server
   ↓ DuckDuckGo search          (/search, /list)
   ↓ fetch (httpx)              (/search, /page)
+     ↓ 403など → playwrightで再取得
      ↓ bot / non-200 → cache → skip
      ↓ HTML ok → extract
      ↓ small → playwright escalation
@@ -352,7 +358,7 @@ server
 
 * 429
 * 503
-* 403 / bot detection
+* 403（Playwright再取得も失敗した場合）/ bot detection
 * network error
 
 保存先:

@@ -162,6 +162,27 @@ def _env_bool(name: str, default: bool) -> bool:
     return v.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_statuses(name: str, default: str) -> tuple[int, ...]:
+    raw = os.getenv(name, default)
+    if not raw.strip():
+        return ()
+    statuses: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            status = int(part)
+        except ValueError:
+            logger.warning("Invalid status code in %s: %r", name, part)
+            continue
+        if not 100 <= status <= 599:
+            logger.warning("Out-of-range status code in %s: %r", name, part)
+            continue
+        statuses.append(status)
+    return tuple(statuses)
+
+
 def _build_fetch_policy() -> FetchPolicy:
     wait_until = os.getenv("BROWSER_WAIT_UNTIL", "domcontentloaded").strip().lower()
     if wait_until not in {"commit", "domcontentloaded", "load", "networkidle"}:
@@ -189,6 +210,10 @@ def _build_fetch_policy() -> FetchPolicy:
             "BROWSER_WAIT_SELECTOR_TIMEOUT_MS", 2000
         ),
         browser_extra_wait_ms=_env_int("BROWSER_EXTRA_WAIT_MS", 250),
+        browser_storage_state=os.getenv(
+            "BROWSER_STATE_PATH", ".browser-state.json"
+        ).strip()
+        or None,
     )
 
 
@@ -231,6 +256,9 @@ async def startup() -> None:
             "MIN_HTML_CHARS_FOR_ESCALATION", 2000
         ),
         min_markdown_chars=_env_int("MIN_MARKDOWN_CHARS", 400),
+        browser_escalation_statuses=_env_statuses(
+            "BROWSER_ESCALATE_STATUSES", "403"
+        ),
         negative_cache=NegativeCacheConfig(
             dir_path=os.getenv("NEG_CACHE_DIR", ".negcache"),
             ttl_seconds=_env_int("NEG_CACHE_TTL_S", 1800),
