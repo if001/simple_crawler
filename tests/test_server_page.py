@@ -48,7 +48,7 @@ def test_page_returns_structured_error(monkeypatch):
     }
 
 
-def test_page_does_not_hide_partial_failure(monkeypatch):
+def test_page_returns_partial_success_with_errors(monkeypatch):
     monkeypatch.setattr(
         server,
         "_pipeline",
@@ -59,21 +59,24 @@ def test_page_does_not_hide_partial_failure(monkeypatch):
                     title="OK",
                     markdown="content",
                 ),
-                ErrorType(status=429, message="bad request"),
+                ErrorType(status=429, message="rate limited by upstream"),
             ]
         ),
     )
     monkeypatch.setattr(server, "_http_client", SimpleNamespace())
 
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(
-            server.page(
-                server.PageRequest(
-                    urls="https://example.com/ok,https://example.com/rate-limited"
-                )
+    response = asyncio.run(
+        server.page(
+            server.PageRequest(
+                urls="https://example.com/ok,https://example.com/rate-limited"
             )
         )
+    )
 
-    assert exc_info.value.status_code == 429
-    assert exc_info.value.detail["code"] == "PAGE_FETCH_FAILED"
-    assert exc_info.value.detail["errors"][0]["code"] == "UPSTREAM_RATE_LIMITED"
+    assert [doc.url for doc in response.docs] == ["https://example.com/ok"]
+    assert len(response.errors) == 1
+    error = response.errors[0]
+    assert error.url == "https://example.com/rate-limited"
+    assert error.code == "UPSTREAM_RATE_LIMITED"
+    assert error.status_code == 429
+    assert error.message == "rate limited by upstream"

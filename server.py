@@ -88,8 +88,16 @@ class SearchResponse(BaseModel):
     docs: List[DocOut]
 
 
+class PageErrorOut(BaseModel):
+    url: str
+    code: str
+    status_code: int
+    message: str
+
+
 class PageResponse(BaseModel):
     docs: List[DocOut]
+    errors: List[PageErrorOut] = Field(default_factory=list)
 
 
 class ListResponse(BaseModel):
@@ -255,7 +263,19 @@ async def page(req: PageRequest) -> PageResponse:
         else:
             docs.append(result)
 
-    if errors:
+    error_out = [
+        PageErrorOut(
+            url=url,
+            code=_page_error_code(error.status),
+            status_code=error.status,
+            message=error.message,
+        )
+        for url, error in errors
+    ]
+
+    # 全件失敗のときだけ HTTP エラーにする。一部だけ失敗した場合は
+    # 取得成功した docs と失敗した errors を両方返す（部分成功）。
+    if errors and not docs:
         failed_count = len(errors)
         requested_count = len(urls)
         raise HTTPException(
@@ -266,19 +286,12 @@ async def page(req: PageRequest) -> PageResponse:
                     f"Failed to fetch {failed_count} of {requested_count} requested "
                     "page(s)."
                 ),
-                "errors": [
-                    {
-                        "url": url,
-                        "code": _page_error_code(error.status),
-                        "status_code": error.status,
-                        "message": error.message,
-                    }
-                    for url, error in errors
-                ],
+                "errors": [e.model_dump() for e in error_out],
             },
         )
     return PageResponse(
         docs=[DocOut(url=d.url, title=d.title, markdown=d.markdown) for d in docs],
+        errors=error_out,
     )
 
 

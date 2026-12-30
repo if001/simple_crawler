@@ -22,6 +22,32 @@ from logging import getLogger, basicConfig, INFO
 basicConfig(format="%(name)s [%(levelname)s]: %(message)s")
 logger = getLogger(__name__)
 
+_HTTP_ERROR_MESSAGES = {
+    400: "bad request",
+    401: "authentication required",
+    403: "access denied (upstream may be blocking automated access)",
+    404: "not found",
+    405: "method not allowed",
+    408: "request timeout",
+    410: "gone",
+    429: "rate limited by upstream",
+    500: "server error",
+    502: "bad gateway",
+    503: "service unavailable",
+    504: "gateway timeout",
+}
+
+
+def _describe_status(status: int, *, bot_reason: Optional[str] = None) -> str:
+    """Translate an upstream HTTP status into a human-readable error message."""
+    if 400 <= status < 500:
+        message = _HTTP_ERROR_MESSAGES.get(status, f"client error ({status})")
+    else:
+        message = _HTTP_ERROR_MESSAGES.get(status, f"upstream error ({status})")
+    if bot_reason:
+        message = f"{message} (bot detection: {bot_reason})"
+    return message
+
 
 @dataclass(frozen=True)
 class PipelineConfig:
@@ -67,43 +93,53 @@ class SearchScrapePipeline:
         page = await self._fetcher.fetch_browser(url)
         # browserでも200以外ならキャッシュ
         if page.status_code != 200:
-            logger.warning("browser not 200: {page.status_code}")
+            logger.warning(f"browser not 200: {page.status_code}")
+            bot_reason = self._bot.detect(page)
             self._neg_cache.put(
                 url,
                 page.status_code,
                 f"browser_non_200:{page.status_code}",
             )
-            if 400 <= page.status_code < 500:
-                return ErrorType(status=page.status_code, message="bad request")
-            else:
-                return ErrorType(status=500, message="server error")
+            return ErrorType(
+                status=page.status_code if 400 <= page.status_code < 500 else 500,
+                message=_describe_status(page.status_code, bot_reason=bot_reason),
+            )
 
         ct2 = (page.content_type or "").lower()
         if ct2 and "text/html" not in ct2:
             logger.warning("browser non html")
             self._neg_cache.put(url, page.status_code, f"browser_non_html:{ct2}")
-            return ErrorType(status=500, message="negative cache")
+            return ErrorType(
+                status=500, message=f"unsupported content type: {ct2}"
+            )
 
         # browser結果もbot判定（HTTP段階ルールだがHTML本文は見れる）
         bot2 = self._bot.detect(page)
         if bot2 is not None:
-            logger.warning("browser bot: {bot2}")
+            logger.warning(f"browser bot: {bot2}")
             self._neg_cache.put(
                 url,
                 403 if page.status_code == 200 else page.status_code,
                 f"bot:{bot2}",
             )
             return ErrorType(
-                status=500,
-                message=f"negative cache. may be bot detect. reason: {bot_reason}",
+                status=403 if page.status_code == 200 else page.status_code,
+                message=f"bot challenge detected (reason: {bot2})",
             )
         return page
 
     async def fetch_one(self, url: str) -> MarkdownDocument | ErrorType:
         # 1) negative cache チェック（再アクセスしない）
-        if self._neg_cache.get(url) is not None:
-            logger.warning(f"negative cache: {url}")
-            return ErrorType(status=500, message="negative cache")
+        cached = self._neg_cache.get(url)
+        if cached is not None:
+            logger.warning(f"negative cache: {url} ({cached.reason})")
+            return ErrorType(
+                status=cached.status_code if 400 <= cached.status_code < 500 else 500,
+                message=(
+                    f"recently failed ({cached.reason}); "
+                    "not retried while the negative cache is valid"
+                ),
+            )
 
         await self._limiter.acquire(url)
         try:
@@ -113,20 +149,28 @@ class SearchScrapePipeline:
             # 3) 200以外は negative cache に入れて終了
             if page.status_code != 200:
                 logger.warning(f"not200, {page.status_code}: {url}")
+                bot_reason = self._bot.detect(page)
                 self._neg_cache.put(
                     url, page.status_code, f"non_200:{page.status_code}"
                 )
-                if 400 <= page.status_code < 500:
-                    return ErrorType(status=page.status_code, message="bad request")
-                else:
-                    return ErrorType(status=500, message="server error")
+                return ErrorType(
+                    status=(
+                        page.status_code if 400 <= page.status_code < 500 else 500
+                    ),
+                    message=_describe_status(
+                        page.status_code, bot_reason=bot_reason
+                    ),
+                )
 
             # 4) content-typeでHTML以外を除外（テキストのみ）
             ct = (page.content_type or "").lower()
             if "text/html" not in ct:
                 logger.warning("content type not text/html")
                 self._neg_cache.put(url, page.status_code, f"non_html:{ct}")
-                return ErrorType(status=500, message="negative cache")
+                return ErrorType(
+                    status=500,
+                    message=f"unsupported content type: {ct or 'unknown'}",
+                )
 
             # 5) bot/challenge判定（HTTP段階）
             bot_reason = self._bot.detect(page)
@@ -140,8 +184,8 @@ class SearchScrapePipeline:
                         f"bot:{bot_reason}",
                     )
                     return ErrorType(
-                        status=500,
-                        message=f"negative cache. may be bot detect. reason: {bot_reason}",
+                        status=403 if page.status_code == 200 else page.status_code,
+                        message=f"bot challenge detected (reason: {bot_reason})",
                     )
 
             # 6) 本文抽出前の “薄いHTML” なら browser昇格（可能なら）
@@ -151,7 +195,7 @@ class SearchScrapePipeline:
                     if isinstance(page, ErrorType):
                         return page
                 except Exception as e:
-                    logger.error("browser error: {e}")
+                    logger.error(f"browser error: {e}")
                     pass
 
             # 7) 抽出 → markdown
